@@ -953,6 +953,140 @@ function beritahuPembatalan(pesanan) {
   tampilkanNotifikasi(judul, isi, `batal-${pesanan.id}`);
 }
 
+// ===================== Pantau perubahan barang real-time + notifikasi (admin) =====================
+// Semua penulisan barang memakai stempel `diubah`, jadi satu listener ini menangkap perubahan dari
+// mana pun: tambah, edit, harga jual, struk, dan import Excel, dari perangkat ini maupun admin lain.
+// Biaya: 1 pembacaan per barang yang berubah per panel admin yang terbuka.
+const JEDA_NOTIF_BARANG = 2000; // perubahan beruntun digabung jadi satu notifikasi
+let hentikanPantauBarang = null;
+let hentikanPantauHapus = null;
+let barangTerpantau = new Map(); // keadaan terakhir tiap barang, pembanding harga lama → baru
+let antrianBarang = new Map(); // id → { awal, akhir } (akhir null = dihapus)
+let timerNotifBarang = null;
+
+function berhentiPantauBarang() {
+  hentikanPantauBarang?.();
+  hentikanPantauHapus?.();
+  hentikanPantauBarang = null;
+  hentikanPantauHapus = null;
+  clearTimeout(timerNotifBarang);
+  barangTerpantau = new Map();
+  antrianBarang = new Map();
+}
+
+function mulaiPantauBarang() {
+  berhentiPantauBarang();
+  barangTerpantau = new Map(barangCache.map((item) => [item.id, item]));
+
+  hentikanPantauBarang = onSnapshot(
+    query(collection(db, "barang"), where("diubah", ">", Timestamp.fromMillis(metaCacheBarang.lastSync))),
+    (snapshot) => {
+      snapshot.docChanges().forEach((c) => {
+        // Tunggu sampai server menerima, supaya penulisan yang ditolak tidak diberitahukan.
+        if (c.type === "removed" || c.doc.metadata.hasPendingWrites) return;
+        antrikanPerubahanBarang(c.doc.id, normalizeBarang(c.doc.id, c.doc.data()));
+      });
+    },
+    (error) => console.warn("Pemantauan perubahan barang berhenti.", error)
+  );
+
+  hentikanPantauHapus = onSnapshot(
+    REF_META_BARANG(),
+    (snap) => {
+      if (snap.metadata.hasPendingWrites) return;
+      (snap.exists() ? snap.data().dihapus || [] : []).forEach((entri) => {
+        const id = String(entri).split("|")[0];
+        if (barangTerpantau.has(id)) antrikanPerubahanBarang(id, null);
+      });
+    },
+    (error) => console.warn("Pemantauan penghapusan barang berhenti.", error)
+  );
+}
+
+function antrikanPerubahanBarang(id, akhir) {
+  const awal = antrianBarang.has(id) ? antrianBarang.get(id).awal : barangTerpantau.get(id) || null;
+  antrianBarang.set(id, { awal, akhir });
+  if (akhir) barangTerpantau.set(id, akhir);
+  else barangTerpantau.delete(id);
+  clearTimeout(timerNotifBarang);
+  timerNotifBarang = setTimeout(kirimNotifikasiBarang, JEDA_NOTIF_BARANG);
+}
+
+function samaDataBarang(a, b) {
+  return ["nama", "harga", "satuan", "isiPerSatuan", "hargaJual"].every((kunci) => a[kunci] === b[kunci]);
+}
+
+// Hasil: { judul, isi } atau null bila tidak ada yang perlu diberitahukan.
+function uraikanPerubahanBarang({ awal, akhir }) {
+  if (!awal && !akhir) return null;
+  if (!akhir) return { judul: `Barang dihapus: ${awal.nama}`, isi: `Harga terakhir ${formatRupiah(awal.harga)} / ${awal.satuan}` };
+
+  const oleh = (email) => (email ? `Oleh ${getUserNameFromEmail(email)}` : "");
+  if (!awal) {
+    const isi = [`${formatRupiah(akhir.harga)} / ${akhir.satuan}`];
+    if (akhir.hargaJual > 0) isi.push(`Harga jual ${formatRupiah(akhir.hargaJual)} / pcs`);
+    return { judul: `Barang baru: ${akhir.nama}`, isi: [...isi, oleh(akhir.editedBy)].filter(Boolean).join("\n") };
+  }
+  if (samaDataBarang(awal, akhir)) return null;
+
+  const judul = [];
+  const isi = [];
+  const bandingkan = (label, lama, baru) => {
+    if (lama === baru) return;
+    const selisih = baru - lama;
+    const persen = lama > 0 ? `, ${selisih > 0 ? "+" : "-"}${(Math.abs(selisih) / lama * 100).toLocaleString("id-ID", { maximumFractionDigits: 1 })}%` : "";
+    judul.push(`${selisih > 0 ? "▲" : "▼"} ${label} ${selisih > 0 ? "naik" : "turun"}`);
+    isi.push(`${label}: ${formatRupiah(lama)} → ${formatRupiah(baru)} (${selisih > 0 ? "+" : "-"}${formatRupiah(Math.abs(selisih))}${persen})`);
+  };
+  bandingkan("Harga modal", awal.harga, akhir.harga);
+  if (awal.hargaJual > 0 && akhir.hargaJual > 0) {
+    bandingkan("Harga jual", awal.hargaJual, akhir.hargaJual);
+  } else if (awal.hargaJual !== akhir.hargaJual) {
+    judul.push(akhir.hargaJual > 0 ? "Harga jual diatur" : "Harga jual dikosongkan");
+    isi.push(akhir.hargaJual > 0 ? `Harga jual: ${formatRupiah(akhir.hargaJual)} / pcs` : `Harga jual sebelumnya: ${formatRupiah(awal.hargaJual)} / pcs`);
+  }
+  if (awal.nama !== akhir.nama) isi.push(`Nama: ${awal.nama} → ${akhir.nama}`);
+  if (awal.satuan !== akhir.satuan || awal.isiPerSatuan !== akhir.isiPerSatuan) {
+    isi.push(`Satuan: ${awal.satuan} isi ${awal.isiPerSatuan} → ${akhir.satuan} isi ${akhir.isiPerSatuan}`);
+  }
+  // Menyimpan harga jual tidak mengubah editedAt/editedBy; pengubahnya ada di hargaJualDiubahOleh.
+  const lewatEdit = keMilis(awal.editedAt) !== keMilis(akhir.editedAt);
+  isi.push(oleh(lewatEdit ? akhir.editedBy : akhir.hargaJualDiubahOleh || akhir.editedBy));
+  return { judul: `${judul.join(" & ") || "Barang diperbarui"}: ${akhir.nama}`, isi: isi.filter(Boolean).join("\n") };
+}
+
+function kirimNotifikasiBarang() {
+  const perubahan = [...antrianBarang.entries()]
+    .map(([id, p]) => ({ id, ...p, teks: uraikanPerubahanBarang(p) }))
+    .filter((p) => p.teks);
+  antrianBarang = new Map();
+  if (!perubahan.length || peran !== "admin") return;
+
+  // Yang belum ada di cache berarti datang dari perangkat lain: perbarui tabel & tampilkan di layar.
+  // Perubahan dari perangkat ini sudah punya pesan sendiri ("Barang berhasil ditambahkan", dst.).
+  const dariLuar = perubahan.filter(({ id, akhir }) => {
+    const item = barangCache.find((barang) => barang.id === id);
+    return akhir ? !item || !samaDataBarang(item, akhir) : Boolean(item);
+  });
+  if (dariLuar.length) {
+    dariLuar.forEach(({ id, akhir }) => {
+      if (akhir) upsertBarangCache(id, akhir);
+      else barangCache = barangCache.filter((barang) => barang.id !== id);
+    });
+    refreshBarangViews();
+    showAlert(dariLuar.length === 1 ? dariLuar[0].teks.judul : `${dariLuar.length} barang berubah dari perangkat lain.`, "info", 6000);
+  }
+
+  if (perubahan.length === 1) {
+    const [{ id, teks }] = perubahan;
+    tampilkanNotifikasi(teks.judul, teks.isi, `barang-${id}`, "barang");
+    return;
+  }
+  const rincian = perubahan.slice(0, 4).map((p) => p.teks.judul).join("\n")
+    + (perubahan.length > 4 ? `\n+${perubahan.length - 4} barang lainnya` : "");
+  tampilkanNotifikasi(`${perubahan.length} barang berubah`, rincian, `barang-ringkasan-${Date.now()}`, "barang");
+}
+
 // ---------- Notifikasi sistem (PC/HP) ----------
 const KUNCI_NOTIFIKASI = "toko-h-endun:notifikasi-pesanan";
 
@@ -975,9 +1109,9 @@ async function daftarkanServiceWorker() {
   }
 }
 
-async function tampilkanNotifikasi(judul, isi, tag) {
+async function tampilkanNotifikasi(judul, isi, tag, tujuan = "pesanan") {
   if (!notifikasiAktif()) return;
-  const opsi = { body: isi, tag, renotify: true, icon: "ikon-192.png", badge: "ikon-192.png", data: { tujuan: "pesanan" } };
+  const opsi = { body: isi, tag, renotify: true, icon: "ikon-192.png", badge: "ikon-192.png", data: { tujuan } };
   try {
     const registrasi = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistration() : null;
     if (registrasi) {
@@ -987,7 +1121,8 @@ async function tampilkanNotifikasi(judul, isi, tag) {
     const notif = new Notification(judul, opsi);
     notif.onclick = () => {
       window.focus();
-      showPesananAdmin();
+      if (tujuan === "barang") setView("dashboard");
+      else showPesananAdmin();
       notif.close();
     };
   } catch (error) {
@@ -1000,7 +1135,7 @@ function perbaruiTombolNotifikasi() {
   const aktif = notifikasiAktif();
   tombol.classList.toggle("aktif", aktif);
   tombol.setAttribute("aria-pressed", String(aktif));
-  tombol.title = aktif ? "Notifikasi pesanan menyala (klik untuk mematikan)" : "Nyalakan notifikasi pesanan";
+  tombol.title = aktif ? "Notifikasi pesanan & barang menyala (klik untuk mematikan)" : "Nyalakan notifikasi pesanan & barang";
 }
 
 async function aturNotifikasi() {
@@ -1010,7 +1145,7 @@ async function aturNotifikasi() {
   if (notifikasiAktif()) {
     tulisPenyimpanan(KUNCI_NOTIFIKASI, { aktif: false });
     perbaruiTombolNotifikasi();
-    return showAlert("Notifikasi pesanan dimatikan.");
+    return showAlert("Notifikasi dimatikan.");
   }
   let izin = Notification.permission;
   if (izin === "default") izin = await Notification.requestPermission();
@@ -1021,8 +1156,8 @@ async function aturNotifikasi() {
   await daftarkanServiceWorker();
   tulisPenyimpanan(KUNCI_NOTIFIKASI, { aktif: true });
   perbaruiTombolNotifikasi();
-  showAlert("Notifikasi pesanan menyala.");
-  tampilkanNotifikasi("Notifikasi pesanan aktif", "Anda akan diberi tahu saat ada pesanan baru atau pesanan dibatalkan.", "uji-notifikasi");
+  showAlert("Notifikasi pesanan & barang menyala.");
+  tampilkanNotifikasi("Notifikasi aktif", "Anda akan diberi tahu saat ada pesanan baru/dibatalkan, barang ditambah, dan harga berubah.", "uji-notifikasi");
 }
 
 // Hemat kuota: filter "aktif/baru/diproses" hanya membaca pesanan yang belum selesai;
@@ -3990,9 +4125,11 @@ function setupEvents() {
   // Pesanan masuk (admin)
   $("btn-pesanan").addEventListener("click", showPesananAdmin);
   $("notif-btn").addEventListener("click", aturNotifikasi);
-  // Notifikasi diklik saat panel sudah terbuka → service worker meminta membuka halaman Pesanan.
+  // Notifikasi diklik saat panel sudah terbuka → service worker meminta membuka halaman terkait.
   navigator.serviceWorker?.addEventListener("message", (event) => {
-    if (event.data?.jenis === "buka-pesanan" && peran === "admin") showPesananAdmin();
+    if (peran !== "admin") return;
+    if (event.data?.jenis === "buka-pesanan") showPesananAdmin();
+    if (event.data?.jenis === "buka-barang") setView("dashboard");
   });
   $("btnKembaliPesanan").addEventListener("click", () => setView("dashboard"));
   $("pesanan-filter").addEventListener("change", gantiFilterPesanan);
@@ -4164,6 +4301,7 @@ onAuthStateChanged(auth, async (user) => {
     resetStockForm();
     hapusCacheBarang(); // data harga modal tidak ditinggalkan di perangkat setelah keluar
     berhentiPantauPesanan();
+    berhentiPantauBarang();
     setBadgePesanan(0);
     riwayatHargaMentah = null;
     resetStruk();
@@ -4203,6 +4341,7 @@ onAuthStateChanged(auth, async (user) => {
   showBarangLoading();
   try {
     await fetchBarang();
+    mulaiPantauBarang();
     sinkronKatalog();
     mulaiSinkronBerkala();
     mulaiPantauPesanan();

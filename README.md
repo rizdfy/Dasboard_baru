@@ -18,10 +18,11 @@ Di panel admin, tombol **Pesanan** (dengan jumlah pesanan baru) membuka daftar p
 
 Pendaftaran akun pembeli memerlukan **Enable create (sign-up)** aktif di Firebase Console → Authentication → Settings → User actions.
 
-## Notifikasi pesanan (admin)
+## Notifikasi pesanan & barang (admin)
 
 - Selama panel admin terbuka, pesanan dipantau **real-time**: badge di tombol **Pesanan** langsung bertambah & tombolnya berdenyut, judul tab menjadi "(3) Admin Toko H Endun", dan halaman Pesanan ikut diperbarui tanpa refresh.
 - Tombol **lonceng** di samping tombol logout menyalakan notifikasi sistem PC/HP: "Ada 3 pesanan baru" (berisi kode, nama, total) dan "Pesanan #KODE dibatalkan" (saat pembeli membatalkan). Mengklik notifikasi membuka halaman Pesanan.
+- **Perubahan barang** juga diberitahukan lewat lonceng yang sama: barang ditambah, dihapus, diedit, serta harga modal/harga jual naik atau turun (harga lama → baru, selisih, persen, dan siapa yang mengubah). Berlaku untuk edit manual, struk, dan import Excel, dari perangkat ini maupun admin lain. Perubahan yang beruntun digabung jadi satu notifikasi. Perubahan dari perangkat lain langsung masuk ke tabel barang. Biaya: 1 pembacaan Firestore per barang yang berubah per panel admin yang terbuka.
 - `sw.js` (service worker) diperlukan agar notifikasi tampil di Chrome Android; `manifest.json` + `ikon-192.png`/`ikon-512.png` membuat website bisa dipasang ke Layar Utama (di iPhone notifikasi web hanya berjalan dari website yang sudah ditambahkan ke Layar Utama, iOS 16.4+).
 - Batasan: notifikasi hanya dikirim selama panel admin terbuka di browser (boleh di tab belakang/diperkecil). Di HP, browser bisa menidurkan halaman di latar sehingga notifikasi tertunda. Notifikasi saat website tertutup sama sekali memerlukan Firebase Cloud Messaging + Cloud Functions (paket Blaze).
 
